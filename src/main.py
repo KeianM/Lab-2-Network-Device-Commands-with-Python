@@ -1,160 +1,172 @@
-import getpass 
+import json
+from ntc_templates.parse import parse_output
+import getpass
 import logging
 from pathlib import Path
 from netmiko import ConnectHandler
-from netmiko.exceptions import NetmikoTimeoutException
-from paramiko.ssh_exception import AuthenticationException, SSHException
+from netmiko.exceptions import (
+    NetmikoAuthenticationException as AuthenticationException,
+    NetmikoTimeoutException as NetMikoTimeoutException
+)
+from paramiko.ssh_exception import SSHException
 
-import json
-from ntc_templates.parse import parse_output
-
-Path("logs").mkdir(exist_ok=True)
+# Configure logging
+LOG = Path("logs/lab.log")
+LOG.parent.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(
-    filename="logs/lab.log",
+    filename=LOG,
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
+    format="%(asctime)s %(message)s"
 )
 
-
 def main():
-    username = input("Enter your username: ")
-    password = getpass.getpass("Enter your password: ")
+    # Step 3 - Collect credentials securely
+    username = input("Enter username: ").strip()
+    password = getpass.getpass("Enter password: ")
+
+    if not username or not password:
+        print("Username and password cannot be empty.")
+        raise SystemExit(1)
 
     logging.info("[CREDENTIALS_COLLECTED]")
 
-    host = input("Enter Cisco sandbox hostname or IP: ").strip()
+    # Step 4 - Device configuration
+    device = {
+        "device_type": "cisco_ios",
+        "host": "devnetsandboxiosxec9k.cisco.com",
+        "port": 22,
+        "username": username,
+        "password": password,
+        "conn_timeout": 30
+    }
+
     connection = None
 
+    # Establish SSH connection
     try:
-        connection = ConnectHandler(
-            device_type="cisco_ios",
-            host=host,
-            username=username,
-            password=password,
-            port=22,
-        )
+        print("Connecting to Catalyst 9k...")
 
-        prompt = connection.find_prompt()
-        print(f"Connected to device: {prompt}")
-        logging.info("[CONNECT_OK]")
+        connection = ConnectHandler(**device)
+
+        hostname = connection.find_prompt()
+
+        print("SSH connection successful!")
+        print(f"Device prompt: {hostname}")
 
         logging.info("[CONNECT_OK]")
 
-        Path("data/raw").mkdir(parents=True, exist_ok=True)
+        # Step 5 - Run show commands
+        raw_dir = Path("data/raw")
+        raw_dir.mkdir(parents=True, exist_ok=True)
 
-        commands = [
-        "show version",
-        "show ip interface brief",
-        "show inventory",
-        ]
+        commands = {
+            "show version": "show_version.txt",
+            "show ip interface brief": "show_ip_interface_brief.txt",
+            "show inventory": "show_inventory.txt"
+        }
 
-        for command in commands:
+        for command, filename in commands.items():
+            print(f"Running: {command}")
+
             output = connection.send_command(command)
-            logging.info("[CMD_RUN] CMD_RUN: %s", command)
 
-            filename = command.replace(" ", "_") + ".txt"
-            filepath = Path("data/raw") / filename
-            filepath.write_text(output, encoding="utf-8")
+            file_path = raw_dir / filename
+            file_path.write_text(output + "\n", encoding="utf-8")
 
-            print(f"Saved {command} output to {filepath}")
+            logging.info(f"[CMD_RUN:{command}]")
 
-        try:
-            parsed_data = parse_output(
-            platform="cisco_ios",
-            command=command,
-            data=output,
-            )
+            print(f"Output saved to {file_path}")
 
-            if not isinstance(parsed_data, (list, dict)) or not parsed_data:
-                raise ValueError("Parsed output is empty or invalid")
+        logging.info("[CMD_RUN]")
+        print("All show commands completed successfully.")
 
-            Path("data/reports").mkdir(parents=True, exist_ok=True)
+        # Step 6 - Parse output with NTC Templates
+        reports_dir = Path("data/reports")
+        reports_dir.mkdir(parents=True, exist_ok=True)
 
-            parsed_filename = command.replace(" ", "_") + ".json"
-            parsed_filepath = Path("data/reports") / parsed_filename
+        all_parsed = True
 
-            parsed_filepath.write_text(
-                json.dumps(parsed_data, indent=4),
-                encoding="utf-8",
-            )
+        for command, filename in commands.items():
+            try:
+                print(f"Parsing: {command}")
 
-            logging.info("[PARSE_OK] PARSE_OK:%s, command")
-            print(f"Parsed {command}:")
-            print(json.dumps(parsed_data, indent=4))
-    
-        except Exception as error:
-            logging.error(
-            "[PARSe_FAIL] PARSE_FAIL:%s (%s)",
-            command,
-            type(error).__name__,
-            )
-            print(f"Could not parse {command}: {error}")
+                raw_file = raw_dir / filename
+                raw_output = raw_file.read_text(encoding="utf-8")
 
-            version_path = Path("data/reports/show_version.json")
-            interfaces_path =("data/reports/show_ip_interface_brief.json")
-    
-            version_data = json.loads(version_path.read_text(encoding="utf-8"))
-            interfaces = json.loads(interfaces_path.read_text(encoding="utf-8"))
-    
-            device = version_data[0]
-    
-            hostname = device.get("hostname", "Unknown")
-            model = device.get("hardware", "Unknown")
-            version = device.get("version", "Unknown")
-    
-            if isinstance(model, list):
-                model = ", ".join(model)
-    
-            summary = (
-                f"Device Summary\n"
-                f"Hostname: {hostname}\n"
-                f"Model: {model}\n"
-                f"IOS Version: {version}\n\n"
-                f"Interface States\n"
-            )
-    
-            for interface in interfaces:
-                summary += (
-                    f"{interface.get('interface', 'Unknown')}: "
-                    f"IP {interface.get('ip_address', 'Unknown')}, "
-                    f"Status {interface.get('status', 'Uknown')}, "
-                    f"Protocol {interface.get('proto', 'Unknown')}\n"
+                parsed_data = parse_output(
+                    platform="cisco_ios",
+                    command=command,
+                    data=raw_output
                 )
-    
-            print(summary)
-    
-            report_path = Path("data/reports/device_summary.txt")
-            report_path.write_text(summary, encoding="utf-8")
-    
-            logging.info("[REPORT_SAVED]")
-            print(f"Report saved to {report_path}")
 
-    
+                # Validate structured data
+                if not isinstance(parsed_data, (list, dict)) or not parsed_data:
+                    raise ValueError("Parsed data is empty or invalid")
 
-        except AuthenticationException:
-            print("Authentication failed. Please check your username and password.")
-            logging.error("[CONNECT_FAIL] Authentication failed.")
+                # Verify structured keys and values
+                records = (
+                    parsed_data
+                    if isinstance(parsed_data, list)
+                    else [parsed_data]
+                )
 
-        except NetmikoTimeoutException:
-            print("Connection timed out. Check the sandbox host and connectivity.")
-            logging.error("[CONNECT_FAIL] Connection timed out.")
+                if not all(
+                    isinstance(record, dict) and record
+                    and any(record.values())
+                    for record in records
+                ):
+                    raise ValueError("Invalid structured records")
 
-        except SSHException:
-            print("An SSH connection error occured.")
-            logging.error("[CONNECT_FAIL] SSH error.")
+                # Save structured JSON output
+                json_file = reports_dir / filename.replace(".txt", ".json")
 
-        except Exception as error:
-            print(f"Connection failed: {type(error).__name__}")
-            logging.error("[CONNECT_FAIL] %s", type(error).__name__)
+                json_file.write_text(
+                    json.dumps(parsed_data, indent=4),
+                    encoding="utf-8"
+                )
+
+                logging.info(f"[PARSE_OK:{command}]")
+
+                print(f"Parsing successful: {command}")
+                print(f"Structured data saved to {json_file}")
+
+            except Exception as error:
+                all_parsed = False
+                logging.error(f"[PARSE_FAIL:{command}] {error}")
+                print(f"Parsing failed: {command}")
+                print(f"Error: {error}")
+
+        if all_parsed:
+            logging.info("[PARSE_OK]")
+            print("All commands parsed successfully.")
+
+    except AuthenticationException:
+        print("Authentication failed. Check your credentials.")
+        logging.error("[CONNECT_FAIL] Authentication failed")
+
+    except NetMikoTimeoutException:
+        print("Connection timed out. Check sandbox availability.")
+        logging.error("[CONNECT_FAIL] Connection timeout")
+
+    except SSHException:
+        print("SSH connection error.")
+        logging.error("[CONNECT_FAIL] SSH error")
+
+    except Exception as error:
+        print(f"Unexpected error: {type(error).__name__}")
+        logging.error("[CONNECT_FAIL] Unexpected error")
 
     finally:
         if connection is not None:
             connection.disconnect()
+            print("SSH connection closed.")
+
 
 if __name__ == "__main__":
-    logging.info("[LAB2-START] [LAB2_START]")
+    logging.info("[LAB2-START]")
+
     try:
         main()
     finally:
-        logging.info("[LAB2-END] [LAB2_END]")
+        logging.info("[LAB2-END]")
